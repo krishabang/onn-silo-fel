@@ -3,3 +3,6 @@ dist/
 *.bak
 *.pre-cleanup
 __pycache__/
+apk-tmp/
+client/work/
+client/dist/
