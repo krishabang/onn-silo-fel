@@ -1,2 +1,5 @@
 build/
 dist/
+*.bak
+*.pre-cleanup
+__pycache__/

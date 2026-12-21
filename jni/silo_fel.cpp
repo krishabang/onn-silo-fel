@@ -1,8 +1,8 @@
-// onn_nuvio_fel: Dolby Vision profile 7 FEL for Nuvio's built-in ExoPlayer
+// onn_silo_fel: Dolby Vision profile 7 FEL for Silo's built-in ExoPlayer
 // on the onn 4K Pro.
 //
 // Derived from kushmint's onn_syncler_fel (ONN4k-SynclerPatchModule). Zygisk module, active only in
-// the Nuvio packages below. It replaces the JNI natives of android.media.MediaCodec and does what
+// the Plex package below. It replaces the JNI natives of android.media.MediaCodec and does what
 // Kodi FEL's AndroidFEL.cpp does around the base layer decoder:
 //   configure:        a video/dolby-vision HEVC profile on a non-dvhe Amlogic DV decoder (the box hides
 //                     every DV profile, so ExoPlayer takes the first DV decoder: dav1, the AV1 one)
@@ -15,6 +15,7 @@
 //
 // GPL-2.0-or-later (it drives libdvfelplay, GPL-2.0-or-later).
 
+#include <sys/system_properties.h>
 #include <android/dlext.h>
 #include <android/log.h>
 #include <dlfcn.h>
@@ -33,14 +34,13 @@
 
 #include "zygisk.hpp"
 
-#define TAG "NuvioFEL"
+#define TAG "SiloFEL"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
-// Nuvio: Play Store build, GitHub "full" build, and their debug variants.
-static const char* const kTargetPackages[] = {"com.nuvio.app", "com.nuvio.tv", "com.nuvio.appdebug",
-                                              "com.nuviodebug.com", "com.nuvio.tv.debug"};
+// Silo (org.siloserver.silo).
+static const char* const kTargetPackages[] = {"org.siloserver.silo"};
 static const char* kLibName = "libdvfelplay.so";
 
 // ---- libdvfelplay API (include/dvfelplay.h, API version 1), resolved with dlsym ----
@@ -102,6 +102,8 @@ static bool isHevcDvProfile(int p)
   return p == 0x4 || p == 0x8 || p == 0x10 || p == 0x20 || p == 0x40 || p == 0x80 || p == 0x100;
 }
 
+static bool g_diagProbe = false; // Silo only: log what video/hevc streams contain, change nothing
+
 // ---- per MediaCodec state ----
 struct CodecState
 {
@@ -111,8 +113,20 @@ struct CodecState
   int width = 0, height = 0;
   int probes = 0;
   bool decided = false; // probed: handle opened or passthrough chosen
+  bool probeOnly = false; // Silo diagnostic only
+  bool diagDone = false;
+  int diagProbes = 0;
   dvfp* h = nullptr;
   uint64_t queued = 0, filtered = 0, shrunk_bytes = 0, too_big = 0, drops = 0;
+  dvfp_stats prevStats{}; // Silo diagnostic: counters at the previous log
+  int irapLogs = 0, statLogs = 0, noElLogs = 0, ptsLogs = 0, dupLogs = 0;
+  int64_t lastPts = 0;
+  bool havePts = false;
+  int64_t lastIrapPts = 0; bool haveIrap = false, raslDropping = false; int raslLogs = 0; int dropMode = 0;
+  int raslDrops = 0; bool dropRasl = false; unsigned propTick = 0;
+  int64_t uniq[64]; int uniqN = 0, uniqPos = 0; int uniqFixes = 0;
+  int64_t ptsRing[256] = {0};
+  int ringPos = 0, ringN = 0;
   // from native_setup / native_setCallback, for the P8 decoder swap
   std::string name;
   bool setupKnown = false, nameIsType = false;
@@ -176,6 +190,12 @@ static void closeHandleLocked(CodecState* s, const char* why)
   s->decided = false;
   s->probes = 0;
   s->queued = s->filtered = s->shrunk_bytes = s->too_big = s->drops = 0;
+  s->prevStats = dvfp_stats{};
+  s->irapLogs = s->statLogs = s->noElLogs = s->ptsLogs = s->dupLogs = 0;
+  s->havePts = false;
+  s->uniqN = 0; s->uniqPos = 0; s->uniqFixes = 0;
+  s->raslDrops = 0; s->dropRasl = false; s->haveIrap = false; s->raslDropping = false; s->raslLogs = 0; s->dropMode = 0; s->propTick = 0;
+  s->ringPos = s->ringN = 0;
 }
 
 // ---- original natives ----
@@ -326,6 +346,16 @@ static void h_configure(JNIEnv* env, jobject thiz, jobjectArray keys, jobjectArr
   }
 
   bool encoder = (flags & 1) != 0; // CONFIGURE_FLAG_ENCODE
+  if (g_diagProbe && g_libOk && !encoder && (mime == "video/hevc" || mime == "video/dolby-vision") && surface && !crypto && width >= 1280)
+  {
+    CodecState* ds = findState(env, thiz, true);
+    std::lock_guard<std::mutex> dg(ds->lock);
+    ds->probeOnly = true;
+    ds->diagDone = false;
+    ds->diagProbes = 0;
+    LOGI("diag: video/hevc profile 0x%x %dx%d, probing the first access units, nothing is changed",
+         profile, width, height);
+  }
   if (g_libOk && !encoder && mime == "video/hevc" && profile == kDvheSt && surface && !crypto &&
       mimeIdx >= 0)
   {
@@ -365,7 +395,11 @@ static void h_configure(JNIEnv* env, jobject thiz, jobjectArray keys, jobjectArr
     }
     s->width = width;
     s->height = height;
-    s->candidate = g_libOk && profile == kDvheDtb && surface && !crypto;
+    // Silo tags P7 files as profile 8 before MediaCodec; let the stream probe decide (P8 falls through to passthrough)
+    bool silo8 = g_diagProbe && profile == kDvheSt && width >= 1280;
+    s->candidate = g_libOk && (profile == kDvheDtb || silo8) && surface && !crypto;
+    if (silo8 && s->candidate)
+      LOGI("Silo: profile 8 configure, probing the stream for a P7 FEL layer");
     LOGI("configure %s profile 0x%x %dx%d surface %d crypto %d -> %s", mime.c_str(), profile, width,
          height, surface != nullptr, crypto != nullptr,
          s->candidate ? "P7: FEL/convert path, profile -> DvheSt" : "untouched");
@@ -425,10 +459,66 @@ static void decideLocked(CodecState* s, const uint8_t* data, size_t size)
     LOGE("dvfp_open CONVERT failed: passthrough (raw P7 RPU)");
 }
 
+// ---- Silo diagnostic: report what a video/hevc stream contains (read-only, nothing is modified) ----
+static void diagProbeLocked(JNIEnv* env, jobject thiz, CodecState* s, jint index, jint offset, jint size)
+{
+  jobject bb = o_getBuffer(env, thiz, JNI_TRUE, index);
+  if (env->ExceptionCheck())
+  {
+    env->ExceptionClear();
+    return;
+  }
+  if (!bb)
+    return;
+  uint8_t* base = (uint8_t*)env->GetDirectBufferAddress(bb);
+  jlong cap = env->GetDirectBufferCapacity(bb);
+  env->DeleteLocalRef(bb);
+  if (!base || offset < 0 || (jlong)offset + size > cap)
+    return;
+  const uint8_t* d = base + offset;
+  int cnt[64] = {0};
+  bool startCodes = false;
+  for (jint i = 0; i + 3 < size; i++)
+  {
+    if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1)
+    {
+      startCodes = true;
+      cnt[(d[i + 3] >> 1) & 0x3F]++;
+      i += 3;
+    }
+  }
+  std::string nals;
+  for (int t = 0; t < 64; t++)
+    if (cnt[t])
+      nals += "t" + std::to_string(t) + "x" + std::to_string(cnt[t]) + " ";
+  static const char* hex = "0123456789abcdef";
+  std::string head;
+  for (jint i = 0; i < 8 && i < size; i++)
+  {
+    head += hex[d[i] >> 4];
+    head += hex[d[i] & 15];
+    head += ' ';
+  }
+  dvfp_rpu_info info{};
+  int rc = F.probe(d, (size_t)size, &info);
+  s->diagProbes++;
+  LOGI("diag AU %d (%d B, %s): head %s| nals %s| probe rc %d has_rpu %d profile %d el_type %d has_el %d",
+       s->diagProbes, size, startCodes ? "annexb" : "no start codes", head.c_str(), nals.c_str(), rc,
+       (int)info.has_rpu, (int)info.profile, (int)info.el_type, (int)info.has_el);
+  if (s->diagProbes >= 6)
+    s->diagDone = true;
+}
+
 static void h_queueInputBuffer(JNIEnv* env, jobject thiz, jint index, jint offset, jint size,
                                jlong ptsUs, jint flags)
 {
   CodecState* s = findState(env, thiz, false);
+  if (s && s->probeOnly && !s->diagDone && size > 0 && !(flags & kBufferFlagCodecConfig))
+  {
+    std::lock_guard<std::mutex> dg(s->lock);
+    if (!s->diagDone)
+      diagProbeLocked(env, thiz, s, index, offset, size);
+  }
   if (!s || !s->candidate || size <= 0 || (flags & kBufferFlagCodecConfig))
   {
     o_queueInputBuffer(env, thiz, index, offset, size, ptsUs, flags);
@@ -462,6 +552,81 @@ static void h_queueInputBuffer(JNIEnv* env, jobject thiz, jint index, jint offse
     return;
   }
 
+  // diagnostic: debug.silofel.drop_rasl=1 skips RASL leading pictures
+  if ((s->propTick++ % 30) == 0)
+  {
+    char v[PROP_VALUE_MAX] = {0};
+    __system_property_get("debug.silofel.drop_rasl", v);
+    // default 2 (segment-start leading pictures only); property 0 = off, 1 = all RASL
+    int mode = v[0] == '0' ? 0 : (v[0] == '1' ? 1 : 2);
+    if (mode != s->dropMode)
+      LOGI("drop_rasl mode now %d", mode);
+    s->dropMode = mode;
+    s->dropRasl = mode != 0;
+  }
+  if (s->dropRasl)
+  {
+    int vt = -1;
+    jint lim = size < 2048 ? size : 2048;
+    for (jint i = 0; i + 3 < lim; i++)
+      if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1)
+      {
+        int t = (data[i + 3] >> 1) & 0x3F;
+        if (t < 32) { vt = t; break; }
+        i += 3;
+      }
+    bool rasl = (vt == 8 || vt == 9);
+    bool drop = false;
+    if (vt >= 16 && vt <= 21)
+    {
+      s->lastIrapPts = ptsUs;
+      s->haveIrap = true;
+      s->raslDropping = false;
+    }
+    else if (rasl)
+    {
+      if (s->dropMode == 1)
+        drop = true;
+      else
+      {
+        if (!s->raslDropping && s->haveIrap)
+        {
+          int64_t d = ptsUs - s->lastIrapPts;
+          bool collide = d <= 5000 && d >= -5000;
+          if (s->raslLogs++ < 12)
+            LOGI("drop_rasl: first RASL pts %lld vs CRA %lld delta %lld us -> %s", (long long)ptsUs,
+                 (long long)s->lastIrapPts, (long long)d, collide ? "DROP" : "keep");
+          s->raslDropping = collide;
+        }
+        drop = s->raslDropping;
+      }
+    }
+    else if (vt >= 0)
+      s->raslDropping = false;
+    if (drop)
+    {
+      s->raslDrops++;
+      o_queueInputBuffer(env, thiz, index, offset, 0, ptsUs, flags);
+      return;
+    }
+  }
+  // make every picture's pts unique (segment starts can repeat a pts); the
+  // library pairs base and EL pictures by pts, so a repeat can mispair them
+  {
+    bool again = true;
+    int fixed = 0;
+    while (again && fixed < 32)
+    {
+      again = false;
+      for (int i = 0; i < s->uniqN; i++)
+        if (s->uniq[i] == ptsUs) { ptsUs += 1000; fixed++; again = true; break; }
+    }
+    if (fixed && s->uniqFixes++ < 40)
+      LOGI("uniq: pts bumped by %d ms (fixes %d)", fixed, s->uniqFixes);
+    s->uniq[s->uniqPos] = ptsUs;
+    s->uniqPos = (s->uniqPos + 1) % 64;
+    if (s->uniqN < 64) s->uniqN++;
+  }
   const uint8_t* out = nullptr;
   size_t outSize = 0;
   if (F.filter(s->h, data, size, &out, &outSize) != 0 || !out || !outSize)
@@ -637,8 +802,99 @@ static bool loadLib()
   return ok;
 }
 
+// ---- Silo: report native Profile 7 on the dvhe decoders (MediaCodecList.getCodecCapabilities) ----
+static bool g_spoofCaps = false;
+static jobject (*o_getCodecCapabilities)(JNIEnv*, jclass, jint, jstring) = nullptr;
+
+static jobject h_getCodecCapabilities(JNIEnv* env, jclass clazz, jint index, jstring type)
+{
+  jobject caps = o_getCodecCapabilities(env, clazz, index, type);
+  if (!g_spoofCaps || !caps || !type || env->ExceptionCheck())
+    return caps;
+  std::string mime = jstr(env, type);
+  if (mime == "video/hevc")
+  {
+    jclass capsCls = env->GetObjectClass(caps);
+    jfieldID fMax = env->GetFieldID(capsCls, "mMaxSupportedInstances", "I");
+    if (fMax)
+    {
+      jint cur = env->GetIntField(caps, fMax);
+      if (cur < 2)
+      {
+        env->SetIntField(caps, fMax, 2);
+        LOGI("cap spoof: bumped video/hevc mMaxSupportedInstances %d -> 2", cur);
+      }
+    }
+    else
+      env->ExceptionClear();
+    return caps;
+  }
+  if (mime != "video/dolby-vision")
+    return caps;
+  jmethodID mName = env->GetStaticMethodID(clazz, "getCodecName", "(I)Ljava/lang/String;");
+  if (!mName) { env->ExceptionClear(); return caps; }
+  jstring jn = (jstring)env->CallStaticObjectMethod(clazz, mName, index);
+  if (env->ExceptionCheck() || !jn) { env->ExceptionClear(); return caps; }
+  std::string codec = jstr(env, jn);
+  env->DeleteLocalRef(jn);
+  if (codec.find("dvhe") == std::string::npos)
+    return caps;
+  jclass capsCls = env->GetObjectClass(caps);
+  jfieldID fPL = env->GetFieldID(capsCls, "profileLevels", "[Landroid/media/MediaCodecInfo$CodecProfileLevel;");
+  jclass plCls = env->FindClass("android/media/MediaCodecInfo$CodecProfileLevel");
+  if (!fPL || !plCls) { env->ExceptionClear(); return caps; }
+  jfieldID fP = env->GetFieldID(plCls, "profile", "I");
+  jfieldID fL = env->GetFieldID(plCls, "level", "I");
+  jmethodID ctor = env->GetMethodID(plCls, "<init>", "()V");
+  if (!fP || !fL || !ctor) { env->ExceptionClear(); return caps; }
+  jobjectArray old = (jobjectArray)env->GetObjectField(caps, fPL);
+  jsize n = old ? env->GetArrayLength(old) : 0;
+  bool hasP7 = false, hasP8 = false;
+  jint lvl = 0;
+  for (jsize i = 0; i < n; i++)
+  {
+    jobject e = env->GetObjectArrayElement(old, i);
+    jint pr = env->GetIntField(e, fP), lv = env->GetIntField(e, fL);
+    if (pr == kDvheDtb) hasP7 = true;
+    if (pr == kDvheSt) { hasP8 = true; if (lv > lvl) lvl = lv; }
+    env->DeleteLocalRef(e);
+  }
+  if (hasP7 || !hasP8)
+    return caps;
+  jobjectArray neu = env->NewObjectArray(n + 1, plCls, nullptr);
+  if (!neu) { env->ExceptionClear(); return caps; }
+  for (jsize i = 0; i < n; i++)
+  {
+    jobject e = env->GetObjectArrayElement(old, i);
+    env->SetObjectArrayElement(neu, i, e);
+    env->DeleteLocalRef(e);
+  }
+  jobject add = env->NewObject(plCls, ctor);
+  if (!add) { env->ExceptionClear(); return caps; }
+  env->SetIntField(add, fP, kDvheDtb);
+  env->SetIntField(add, fL, lvl);
+  env->SetObjectArrayElement(neu, n, add);
+  env->SetObjectField(caps, fPL, neu);
+  jfieldID fMax = env->GetFieldID(capsCls, "mMaxSupportedInstances", "I");
+  if (fMax)
+  {
+    jint cur = env->GetIntField(caps, fMax);
+    if (cur < 2)
+      env->SetIntField(caps, fMax, 2);
+    LOGI("cap spoof: added P7 (0x%x/0x%x) to %s (maxInstances %d -> %d)",
+         kDvheDtb, lvl, codec.c_str(), cur, cur < 2 ? 2 : cur);
+  }
+  else
+  {
+    env->ExceptionClear();
+    LOGI("cap spoof: added P7 (0x%x/0x%x) to %s (mMaxSupportedInstances field not found)",
+         kDvheDtb, lvl, codec.c_str());
+  }
+  return caps;
+}
+
 // ---- Zygisk ----
-class NuvioFel : public zygisk::ModuleBase
+class SiloFel : public zygisk::ModuleBase
 {
 public:
   void onLoad(zygisk::Api* api, JNIEnv* env) override
@@ -654,6 +910,8 @@ public:
     for (const char* pkg : kTargetPackages)
       if (name == pkg)
         target_ = true;
+    g_spoofCaps = (name == "org.siloserver.silo");
+    g_diagProbe = g_spoofCaps;
     if (!target_)
     {
       api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
@@ -721,6 +979,17 @@ public:
          hooks[3].fnPtr, hooks[4].fnPtr, hooks[5].fnPtr);
     if (!all)
       g_libOk = false; // configure (if hooked) then never marks a codec as candidate
+    if (g_libOk && g_spoofCaps)
+    {
+      JNINativeMethod cap[] = {{"getCodecCapabilities",
+                                "(ILjava/lang/String;)Landroid/media/MediaCodecInfo$CodecCapabilities;",
+                                (void*)h_getCodecCapabilities}};
+      api_->hookJniNativeMethods(env_, "android/media/MediaCodecList", cap, 1);
+      o_getCodecCapabilities = (decltype(o_getCodecCapabilities))cap[0].fnPtr;
+      if (!o_getCodecCapabilities)
+        g_spoofCaps = false;
+      LOGI("MediaCodecList.getCodecCapabilities hook %s", o_getCodecCapabilities ? "installed" : "NOT FOUND");
+    }
   }
 
 private:
@@ -733,4 +1002,4 @@ private:
   bool target_ = false;
 };
 
-REGISTER_ZYGISK_MODULE(NuvioFel)
+REGISTER_ZYGISK_MODULE(SiloFel)
