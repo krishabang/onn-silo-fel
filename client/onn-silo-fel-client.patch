@@ -1,0 +1,53 @@
+diff --git a/android-shared/src/androidMain/kotlin/org/siloserver/silo/common/player/DolbyVisionTransformQuarantine.kt b/android-shared/src/androidMain/kotlin/org/siloserver/silo/common/player/DolbyVisionTransformQuarantine.kt
+index f07eafc..7b94102 100644
+--- a/android-shared/src/androidMain/kotlin/org/siloserver/silo/common/player/DolbyVisionTransformQuarantine.kt
++++ b/android-shared/src/androidMain/kotlin/org/siloserver/silo/common/player/DolbyVisionTransformQuarantine.kt
+@@ -54,6 +54,9 @@ class DolbyVisionTransformQuarantine internal constructor(
+     fun quarantined(): Set<String> = KNOWN_TRANSFORMATIONS.filterTo(mutableSetOf(), ::isQuarantined)
+ 
+     fun isQuarantined(transformation: String): Boolean {
++        // onn-silo-fel: the transformation no longer rewrites the stream, so a
++        // failure is never the recipe's fault and the claim must stay advertised.
++        if (ONN_SILO_FEL_NEVER_QUARANTINE) return false
+         val key = key(transformation)
+         val recordedAt = store.get(key) ?: return false
+         if (nowMs() - recordedAt > TTL_MS) {
+@@ -80,6 +83,7 @@ class DolbyVisionTransformQuarantine internal constructor(
+         failedTrackType: Int? = null,
+         allowStuckPlaybackQuarantine: Boolean = false,
+     ): List<String> {
++        if (ONN_SILO_FEL_NEVER_QUARANTINE) return emptyList()
+         if (activeTransformations.isEmpty()) return emptyList()
+         if (!isDeviceFault(classification, failedTrackType, allowStuckPlaybackQuarantine)) return emptyList()
+         val withdrawn = activeTransformations.filter { it in KNOWN_TRANSFORMATIONS }
+@@ -94,6 +98,7 @@ class DolbyVisionTransformQuarantine internal constructor(
+ 
+     companion object {
+         private const val TAG = "SiloDovi"
++        private const val ONN_SILO_FEL_NEVER_QUARANTINE = true
+         private const val PREFS_NAME = "silo_dv_transform_quarantine"
+         internal const val TTL_MS: Long = 14L * 24 * 60 * 60 * 1000
+         internal val KNOWN_TRANSFORMATIONS: Set<String> = setOf(CLIENT_DV7_TO_DV81, CLIENT_DV7_TO_HDR10)
+diff --git a/android-shared/src/androidMain/kotlin/org/siloserver/silo/common/player/SiloPlayerFactory.kt b/android-shared/src/androidMain/kotlin/org/siloserver/silo/common/player/SiloPlayerFactory.kt
+index 16de37a..3bf0ec8 100644
+--- a/android-shared/src/androidMain/kotlin/org/siloserver/silo/common/player/SiloPlayerFactory.kt
++++ b/android-shared/src/androidMain/kotlin/org/siloserver/silo/common/player/SiloPlayerFactory.kt
+@@ -794,13 +794,11 @@ class SiloPlayerFactory(
+             .setSubtitleConfigurations(subtitleConfigurations)
+             .setTag(
+                 SiloMediaTransformTag(
+-                    dolbyVisionMode = when {
+-                        org.siloserver.silo.model.playback.CLIENT_DV7_TO_DV81 in transformations ->
+-                            DolbyVisionTransformMode.PROFILE7_TO_PROFILE81
+-                        org.siloserver.silo.model.playback.CLIENT_DV7_TO_HDR10 in transformations ->
+-                            DolbyVisionTransformMode.PROFILE7_TO_HDR10
+-                        else -> DolbyVisionTransformMode.DISABLED
+-                    },
++                    // onn-silo-fel: never rewrite the stream. The plan may still list
++                    // client_dv7_to_dv81 (that claim is what makes the server send the
++                    // untouched original), but the Profile 7 enhancement layer and RPU
++                    // must reach the decoder, where the Zygisk module handles them.
++                    dolbyVisionMode = DolbyVisionTransformMode.DISABLED,
+                     mountInstanceId = mountInstanceId,
+                     mountToken = mountToken,
+                     expectedDynamicRange = expectedDynamicRange,
