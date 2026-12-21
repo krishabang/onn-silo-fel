@@ -1,6 +1,6 @@
-id=onn_nuvio_fel
-name=onn 4K Pro Nuvio DV FEL
-version=2026.12.15.1
-versionCode=2026121501
-author=kushmint
-description=Dolby Vision profile 7 FEL in Nuvio's built-in ExoPlayer (needs Zygisk and the onn_dvfel module). Set Nuvio's Dolby Vision Handling to Off (native).
+id=onn_silo_fel
+name=onn 4K Pro Silo DV FEL
+version=2026.12.21.6
+versionCode=2026122106
+author=kushmint (Silo port: Krille)
+description=Dolby Vision profile 7 FEL in Silo's built-in ExoPlayer (needs Zygisk and the onn_dvfel module).
