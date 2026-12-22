@@ -10,7 +10,7 @@ Two parts, both on the box:
 | **`client/`** (small patch to the Silo client + build script) | Stops the Silo app from deleting the enhancement layer itself, and keeps it asking the server for the original file, so the server direct-plays the untouched MKV (no HLS remux, no server patches). |
 
 > Personal project, no support. Tested on one box (onn 4K Pro, 2nd gen "jarvis2", Android 14, Magisk) with a Silo client built
-> from `Silo-Server/silo-android` commit `a7e821b` (app reports 1.2.0) against a stock Silo server in DUMB. The earlier
+> from `Silo-Server/silo-android` tag `v1.2.0-beta.34` (app reports 1.2.0 build 34) against a stock Silo server in DUMB. The earlier
 > server-side approach (ffmpeg wrapper, patched Silo, watcher) is no longer needed and has been removed.
 
 ## Credit
@@ -67,12 +67,12 @@ The result is the same as direct-playing the MKV from Plex: the module sees a P7
 4. **The patched Silo client.** Needs JDK 21 and Android SDK platform 36 (on macOS: `brew install openjdk@21`,
    `brew install --cask android-commandlinetools`, then `sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools"`).
    ```sh
-   ./client/build.sh            # clones Silo-Server/silo-android, applies the patch, builds -> client/dist/silo-tv-fel-<commit>.apk
-   ./client/install.sh          # uninstalls the stock app if needed, then installs the patched one
+   bash client/build.sh            # clones Silo-Server/silo-android, applies the patch, builds -> client/dist/silo-tv-fel-<commit>.apk
+   bash client/install.sh          # uninstalls the stock app if needed, then installs the patched one
    ```
    The patched build keeps the app ID `org.siloserver.silo` but is signed with a debug key, so the stock app has to be
    uninstalled first (the app's local login and downloads are lost; the server account is not) and a stock update will not
-   install over it. After a Silo client update, run `./client/build.sh` again. If the patch no longer applies, the script says so.
+   install over it. After a Silo client update, run `bash client/build.sh` again. If the patch no longer applies, the script says so.
 
 ### Check it is working
 
@@ -97,14 +97,21 @@ the file should read `decision_reason: client_dv7_to_dv81`, `delivery: original_
 
 ## Tested
 
-Silo client built from commit `a7e821b` (reports 1.2.0), onn 4K Pro, stock Silo server in DUMB:
+Silo Android TV client built from `Silo-Server/silo-android` tag `v1.2.0-beta.34` (reports 1.2.0 build 34) plus the patch in `client/`, onn 4K Pro, stock Silo server in DUMB:
 
-- A FEL test clip and a UHD Blu-ray FEL remux with TrueHD: server plans `original_http` / direct, `FEL on: 3840x2160`, seeking works.
+- P7 FEL UHD Blu-ray remuxes, including one with TrueHD: the server plans `original_http` / direct, `FEL on: 3840x2160`, and seeking works.
+- TrueHD and DTS are passed through to the receiver (with the Lossless-Audio module installed).
+- P7 MEL title: plays as profile 8 (converted to 8.1).
+- P8.1 title: plays normally.
+- HDR10 and SDR titles: play normally.
+- Stock Silo server with all earlier server patches removed.
 
-Not tested: MEL, P8.1, HDR10, SDR and P5 titles in depth, long plays across hours, Dolby Vision TVs in display-led mode.
+These were informal playback checks on one box, not a systematic test run. Not tested: P5, long plays across hours,
+Dolby Vision TVs in display-led mode.
 
 ## Known issues
 
+- When you seek, the frozen frame can show a green tint for a moment; playback then resumes normally without it. It is cosmetic.
 - The client is a local build. After each Silo client update you have to rebuild; a stock update cannot be installed over it.
 - A cleaner long-term fix would be an opt-in claim in the Silo client for devices that decode the enhancement layer
   themselves, which would need the Silo developers.

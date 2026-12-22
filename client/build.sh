@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build the Silo Android TV client with the onn-silo-fel patch applied.
 # Needs: JDK 21, Android SDK (platform 36 + build-tools), git. No server changes.
-#   ./client/build.sh            # latest main of Silo-Server/silo-android
-#   ./client/build.sh <commit>   # a specific commit/tag
+#   bash client/build.sh            # latest main of Silo-Server/silo-android
+#   bash client/build.sh <commit>   # a specific commit/tag
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="$HERE/work"; DIST="$HERE/dist"
@@ -32,6 +32,20 @@ git fetch -q origin "$REF" 2>/dev/null || git fetch -q origin
 git checkout -q FETCH_HEAD 2>/dev/null || git checkout -q "$REF"
 echo "Silo client commit: $(git rev-parse --short HEAD)"
 
+# Report the real version instead of the unstamped local default (0.0.0 / build 0).
+# Taken from the nearest release tag (vX.Y.Z-beta.B, vX.Y.Z-rc.B, vX.Y.Z+B or vX.Y.Z).
+# Override with SILO_VERSION_NAME / SILO_BUILD_NUMBER. The release channel stays "sideload".
+git fetch -q --tags origin 2>/dev/null || true
+if [ -z "${SILO_VERSION_NAME:-}" ] || [ -z "${SILO_BUILD_NUMBER:-}" ]; then
+  TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || git tag --list 'v*' --sort=-creatordate | head -1)"
+  if [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-(beta|rc)\.([0-9]+))?(\+([0-9]+))?$ ]]; then
+    : "${SILO_VERSION_NAME:=${BASH_REMATCH[1]}}"
+    : "${SILO_BUILD_NUMBER:=${BASH_REMATCH[6]:-${BASH_REMATCH[4]:-0}}}"
+  fi
+fi
+export SILO_VERSION_NAME="${SILO_VERSION_NAME:-0.0.0}" SILO_BUILD_NUMBER="${SILO_BUILD_NUMBER:-0}"
+echo "Reporting version $SILO_VERSION_NAME build $SILO_BUILD_NUMBER (nearest tag: ${TAG:-none})"
+
 git apply --check "$HERE/onn-silo-fel-client.patch" || {
   echo "PATCH DOES NOT APPLY to this Silo version. The two files it touches changed:"
   echo "  SiloPlayerFactory.kt (dolbyVisionMode = when {...})"
@@ -48,6 +62,6 @@ echo "sdk.dir=$ANDROID_HOME" > local.properties
 
 APK="$(find androidTvApp/build/outputs/apk/release -name '*universal*release*.apk' | head -1)"
 [ -n "$APK" ] || { echo "no universal APK found"; find androidTvApp/build/outputs -name '*.apk'; exit 3; }
-OUT="$DIST/silo-tv-fel-$(git rev-parse --short HEAD).apk"
+OUT="$DIST/silo-tv-fel-$SILO_VERSION_NAME-b$SILO_BUILD_NUMBER-$(git rev-parse --short HEAD).apk"
 cp "$APK" "$OUT"
 echo "Built: $OUT"
