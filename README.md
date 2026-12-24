@@ -2,6 +2,8 @@
 
 **Dolby Vision profile 7 FEL in the Silo Android TV client on the onn 4K Pro (2026), against an unmodified Silo server.**
 
+**Recommend you use this instead: https://github.com/signde/silo-android**
+
 Two parts, both on the box:
 
 | Part | What it does |
